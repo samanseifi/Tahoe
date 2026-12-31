@@ -118,7 +118,7 @@ namespace Tahoe {
 	if (order == 2)
 		fLHS.SetFormat(ElementMatrixT::kNonSymmetric);
 	else
-		fLHS.SetFormat(ElementMatrixT::kSymmetricUpper);
+		fLHS.SetFormat(ElementMatrixT::kNonSymmetric);
 
     fLHS.Dimension(neq);
     fRHS.Dimension(neq);
@@ -186,7 +186,7 @@ GlobalT::SystemTypeT FSDielectricElastomerQ1P02DT::TangentType(void) const
  	if (order == 2)
  		return GlobalT::kNonSymmetric;
  	else
- 		return GlobalT::kSymmetric;
+ 		return GlobalT::kNonSymmetric;
 
 }
 
@@ -624,6 +624,68 @@ void FSDielectricElastomerQ1P02DT::AddNodalForce(const FieldT& field, int node, 
 /* calculate the LHS of residual, or element stiffness matrix */
   void FSDielectricElastomerQ1P02DT::FormStiffness(double constK)
   {
+	/* Static analysis: consistent tangent by central differences of the internal force. The closed-form
+	 * tangent below omits the terms from the variation of the element-mean dilatation and mean gradient. */
+	if (fIntegrator->Order() != 2)
+	{
+		const int nsd = NumSD(), nen = NumElementNodes(), nme = nsd*nen, neq = nme + nen, nip = NumIP(), elem = CurrElementNumber();
+		const dArrayT rhs_save(fRHS), J_save(fJacobian);
+		const dArray2DT mg_save(fMeanGradient);
+		ArrayT<dMatrixT> F_save(nip);
+		ArrayT<dArrayT> E_save(nip);
+		for (int ip = 0; ip < nip; ip++) { F_save[ip] = fF_List[ip]; E_save[ip] = fE_List[ip]; }
+		const double v_save = fElementVolume[elem], p_save = fPressure[elem];
+
+		/* element size and potential scale set the perturbations */
+		const double size = sqrt(fabs(v_save));
+		double phi = 0.0;
+		for (int a = 0; a < nen; a++) phi = max(phi, fabs(fLocScalarPotential(a,0)));
+
+		dArrayT f[2]; f[0].Dimension(neq); f[1].Dimension(neq);
+		dMatrixT grad_u(nsd), grad_phi(1, nsd);
+		for (int col = 0; col < neq; col++)
+		{
+			const bool mech = col < nme;
+			const int a = mech ? col/nsd : col - nme, i = mech ? col%nsd : 0;
+			const double eps = mech ? 1.0e-6*size : 1.0e-6*max(phi, size);
+			const double u0 = mech ? fLocDisp(a,i) : fLocScalarPotential(a,0), x0 = mech ? fLocCurrCoords(a,i) : 0.0;
+			for (int s = 0; s < 2; s++)
+			{
+				const double d = (s == 0) ? eps : -eps;
+				if (mech) { fLocDisp(a,i) = u0 + d; fLocCurrCoords(a,i) = x0 + d; }
+				else fLocScalarPotential(a,0) = u0 + d;
+
+				/* kinematics as in SetGlobalShape */
+				fCurrShapes->SetDerivatives();
+				double H; double& v = fElementVolume[elem];
+				SetMeanGradient(fMeanGradient, H, v);
+				for (int ip = 0; ip < nip; ip++)
+				{
+					fShapes->GradU(fLocDisp, grad_u, ip);
+					grad_u.PlusIdentity();
+					fJacobian[ip] = grad_u.Det();
+					grad_u *= sqrt(v/(H*fJacobian[ip]));
+					fF_List[ip] = grad_u;
+					fShapes->GradU(fLocScalarPotential, grad_phi, ip);
+					for (int k = 0; k < nsd; k++) fE_List[ip][k] = -grad_phi(0,k);
+				}
+				fRHS = 0.0;
+				FSDielectricElastomerQ1P02DT::FormKd(constK);
+				f[s] = fRHS;
+			}
+			if (mech) { fLocDisp(a,i) = u0; fLocCurrCoords(a,i) = x0; }
+			else fLocScalarPotential(a,0) = u0;
+			for (int r = 0; r < neq; r++) fLHS(r,col) += 0.5*(f[0][r] - f[1][r])/eps;
+		}
+
+		/* restore */
+		fCurrShapes->SetDerivatives();
+		fRHS = rhs_save; fJacobian = J_save; fMeanGradient = mg_save;
+		for (int ip = 0; ip < nip; ip++) { fF_List[ip] = F_save[ip]; fE_List[ip] = E_save[ip]; }
+		fElementVolume[elem] = v_save; fPressure[elem] = p_save;
+		return;
+	}
+
 	/* Time integrator info for dynamic problems */
  	int order = fIntegrator->Order();
 
